@@ -19,7 +19,7 @@ If a per-company count was given:
 npm run jobs -- --from "<path>" --count <count>
 ```
 
-If no count was given, omit `--count` so each company's classic job search paginates until Unipile has no next cursor:
+If no count was given, omit `--count` so each company's classic job search pages through every result (Unipile v2, 50 per request):
 
 ```bash
 npm run jobs -- --from "<path>"

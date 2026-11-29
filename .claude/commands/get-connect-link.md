@@ -5,7 +5,9 @@ argument-hint: "[name | direct]"
 
 Get a Unipile **connect account** link for **$ARGUMENTS**.
 
-Do not curl Unipile. Do not print API keys or the `CONNECT_HOOK_TOKEN` value.
+Do not curl Unipile. Do not print `UNIPILE_V2_API_KEY` or the `CONNECT_HOOK_TOKEN` value.
+
+The CLI uses Unipile v2 hosted auth: each wizard's `redirect_uri` is the hook's own `/done` page, so the colleague's browser comes back to the hook when they finish, and the hook also polls Unipile's account list while a wizard is outstanding. There is no webhook to set up.
 
 ## Tunneled link (default)
 
@@ -31,7 +33,7 @@ Then report:
 - The `WhatsApp:` block verbatim
 - That the link is live only while the process runs, and the hostname changes on restart
 
-Leave it running. When someone completes the wizard it prints `OK <name> connected - account_id <id>` — relay that.
+Leave it running. When someone completes the wizard it prints `OK <name> connected - account_id <id>` (from the redirect, or within about 30s from the account poll if they closed the tab) — relay that.
 
 ## Direct one-shot URL
 
@@ -41,4 +43,4 @@ If `$ARGUMENTS` is `direct`, or the user wants a single URL with no running proc
 npm run connect -- --direct
 ```
 
-Print the wizard URL and the WhatsApp message. Say that it is single-use and that Unipile expires hosted-auth URLs on its daily restart, so it should be sent immediately and not forwarded to a second person.
+Print the wizard URL and the WhatsApp message. Say that it is for one person and expires after `--hours` (default 2), so it should be sent immediately and not forwarded to a second person. Nothing reports back in this mode: after they finish, their browser lands on LinkedIn, and `npm run accounts` shows whether the account arrived.

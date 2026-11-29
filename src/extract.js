@@ -1,4 +1,4 @@
-import { sleep } from "./unipile.js";
+import { SALES_NAV_MAX_LIMIT, sleep } from "./unipile.js";
 import {
   companyKey,
   detectSearchKind,
@@ -32,34 +32,47 @@ export async function humanDelay(config, { first = false } = {}) {
   await sleep(ms);
 }
 
+/**
+ * LinkedIn stops serving a single Sales Navigator search after this many
+ * results, whatever `total_count` says. v1's cursor simply ran out there (a
+ * 1,096-company search returned exactly 1,000); with v2's offset paging we stop
+ * ourselves instead of asking for pages LinkedIn will not serve.
+ */
+export const SALES_NAV_RESULT_CAP = { people: 2500, companies: 1000 };
+
+/** Consecutive pages that add nothing new before we assume offset is not moving. */
+const MAX_STALE_PAGES = 3;
+
 export async function extract({ client, config, url, count, onProgress }) {
   const kind = detectSearchKind(url);
   const normalize = kind === "people" ? normalizeLead : normalizeCompany;
   const keyOf = kind === "people" ? leadKey : companyKey;
-  const limit = config.pageLimit ?? 100;
+  const limit = Math.min(config.pageLimit ?? SALES_NAV_MAX_LIMIT, SALES_NAV_MAX_LIMIT);
+  const cap = SALES_NAV_RESULT_CAP[kind];
   const target = count ?? Infinity;
   const requested = count ?? null;
 
   const seen = new Set();
   const items = [];
-  let cursor;
+  let offset = 0;
   let pages = 0;
+  let stalePages = 0;
   let totalCount = null;
 
   while (items.length < target) {
     await humanDelay(config, { first: pages === 0 });
 
-    const page = await client.search({ url, cursor, limit });
+    const page = await client.search({ url, offset, limit });
     pages += 1;
 
-    const pageItems = Array.isArray(page?.items)
-      ? page.items
-      : Array.isArray(page?.data)
-        ? page.data
+    const pageItems = Array.isArray(page?.data)
+      ? page.data
+      : Array.isArray(page?.items)
+        ? page.items
         : [];
 
     if (totalCount == null) {
-      totalCount = page?.paging?.total_count ?? page?.total_count ?? null;
+      totalCount = page?.total_count ?? page?.paging?.total_count ?? null;
     }
 
     let added = 0;
@@ -83,9 +96,20 @@ export async function extract({ client, config, url, count, onProgress }) {
       pageSize: pageItems.length,
     });
 
-    const next = page?.cursor || page?.next_cursor || null;
-    if (!pageItems.length || !next || items.length >= target) break;
-    cursor = next;
+    // Advance by what came back, not by `limit`: v2's limit is a ceiling and a
+    // page may hold fewer items.
+    offset += pageItems.length;
+    stalePages = added === 0 ? stalePages + 1 : 0;
+
+    if (!pageItems.length || items.length >= target) break;
+    if (totalCount != null && offset >= totalCount) break;
+    if (offset >= cap) break;
+    if (stalePages >= MAX_STALE_PAGES) {
+      console.warn(
+        `  ! ${MAX_STALE_PAGES} pages in a row added no new ${kind}; stopping at offset ${offset}.`,
+      );
+      break;
+    }
   }
 
   return { kind, items, requested, totalCount, pages };

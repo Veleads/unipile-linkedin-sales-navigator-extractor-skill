@@ -1,7 +1,7 @@
 {
   "name": "unipile-lead-extractor",
   "version": "1.0.0",
-  "description": "Extract people or companies from a LinkedIn Sales Navigator search URL via the Unipile API.",
+  "description": "Extract people or companies from a LinkedIn Sales Navigator search URL via the Unipile API v2.",
   "type": "module",
   "bin": {
     "leads": "./src/cli.js"
@@ -13,7 +13,8 @@
     "jobs": "node src/cli.js jobs",
     "connect-link": "node src/cli.js connect-link",
     "connect-hook": "node src/cli.js connect-hook",
-    "connect": "node src/cli.js connect"
+    "connect": "node src/cli.js connect",
+    "test": "node --test test/normalize.test.js test/client.test.js test/connect.test.js"
   },
   "engines": {
     "node": ">=20"
