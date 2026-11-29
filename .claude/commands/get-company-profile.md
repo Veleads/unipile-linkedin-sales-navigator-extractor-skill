@@ -3,7 +3,7 @@ description: Enrich extract JSON (or a single company) with LinkedIn company pro
 argument-hint: <extract.json|company-id-or-slug>
 ---
 
-Retrieve LinkedIn company profiles via Unipile for **$ARGUMENTS**.
+Retrieve LinkedIn company profiles via Unipile (API v2) for **$ARGUMENTS**.
 
 Parse `$ARGUMENTS` as either:
 

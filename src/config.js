@@ -33,34 +33,45 @@ function loadDotEnv() {
 
 loadDotEnv();
 
-/** Strip a scheme and any trailing slash so the DSN is safe to interpolate. */
-function normalizeDsn(dsn) {
-  return dsn.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+export const DEFAULT_BASE_URL = "https://api.unipile.com";
+
+/**
+ * Unipile v2 has one global origin (no per-workspace DSN). Accept it with or
+ * without a scheme, a trailing slash or a trailing /v2, since every request
+ * path already starts with /v2.
+ */
+export function normalizeBaseUrl(raw) {
+  const value = String(raw || "").trim() || DEFAULT_BASE_URL;
+  const withScheme = /^https?:\/\//i.test(value) ? value : `https://${value}`;
+  return withScheme.replace(/\/+$/, "").replace(/\/v2$/i, "");
 }
 
 export function getConfig() {
-  const missing = [];
-  const apiKey = process.env.UNIPILE_API_KEY?.trim();
-  const dsn = process.env.UNIPILE_DSN?.trim();
+  const apiKey = process.env.UNIPILE_V2_API_KEY?.trim();
 
-  if (!apiKey) missing.push("UNIPILE_API_KEY");
-  if (!dsn) missing.push("UNIPILE_DSN");
-
-  if (missing.length) {
+  if (!apiKey) {
+    const legacy = process.env.UNIPILE_API_KEY?.trim()
+      ? "\nUNIPILE_API_KEY / UNIPILE_DSN are Unipile v1 settings and are no longer used."
+      : "";
     throw new Error(
-      `Missing required env var(s): ${missing.join(", ")}.\n` +
-        `Copy .env.example to .env and fill them in.`,
+      `Missing required env var: UNIPILE_V2_API_KEY (a Service Key of your Unipile v2 application).\n` +
+        `Copy .env.example to .env and fill it in.${legacy}`,
     );
   }
 
   return {
     apiKey,
-    baseUrl: `https://${normalizeDsn(dsn)}`,
+    baseUrl: normalizeBaseUrl(process.env.UNIPILE_V2_BASE_URL),
     // Pause between pages. LinkedIn throttles aggressive pagination.
     delayMinMs: Number(process.env.DELAY_MIN_MS ?? 2500),
     delayMaxMs: Number(process.env.DELAY_MAX_MS ?? 6500),
     maxRetries: Number(process.env.MAX_RETRIES ?? 4),
-    pageLimit: 100,
+    // Longest Retry-After the client sleeps through on the same account. A
+    // longer one (e.g. Unipile's per-account daily route quota) moves the work
+    // to the next account instead of stalling the run for hours.
+    maxRetryAfterMs: Number(process.env.MAX_RETRY_AFTER_SECONDS ?? 120) * 1000,
+    // Unipile v2 rejects limit > 50 on Sales Navigator search.
+    pageLimit: 50,
     jobPageLimit: 50,
     // Classic job search defaults to the acting account's location.
     // "Worldwide" keeps a company's postings visible regardless of seat country.
@@ -70,6 +81,13 @@ export function getConfig() {
     connectHookToken: process.env.CONNECT_HOOK_TOKEN?.trim() || "",
     // Only used with --no-tunnel, when you run your own tunnel.
     connectHookPublicUrl: process.env.CONNECT_HOOK_PUBLIC_URL?.trim() || "",
+    // Unipile v2 requires a redirect_uri on every hosted-auth link. `connect
+    // --direct` has no hook to land on, so the browser goes here instead.
+    connectDirectRedirectUrl:
+      process.env.CONNECT_DIRECT_REDIRECT_URL?.trim() || "https://www.linkedin.com/",
+    // How often the running hook checks GET /v2/accounts for a new account
+    // while a wizard it handed out is still valid.
+    connectPollMs: Number(process.env.CONNECT_POLL_SECONDS ?? 30) * 1000,
     connectLogPath: join(
       process.env.OUTPUT_DIR?.trim() || join(ROOT, "output"),
       "connections.jsonl",

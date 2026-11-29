@@ -1,6 +1,8 @@
 import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { isLinkedInAccount } from "./unipile.js";
 
 /** Crawlers that fetch a URL the moment it is pasted into a chat. */
 const LINK_PREVIEW_BOTS =
@@ -15,36 +17,40 @@ export function expiresOnFromHours(hours) {
   return new Date(Date.now() + h * 3600 * 1000).toISOString();
 }
 
+/**
+ * v2 spells providers in lower case ("linkedin"). Any case is accepted on the
+ * command line, so the old `--providers LINKEDIN` still works. Group values
+ * such as "*:SOCIAL" keep their upper case.
+ */
 export function parseProviders(raw) {
-  if (raw == null || raw === "") return ["LINKEDIN"];
+  if (raw == null || raw === "") return ["linkedin"];
   const list = String(raw)
     .split(/[,\s]+/)
-    .map((part) => part.trim().toUpperCase())
-    .filter(Boolean);
-  return list.length ? list : ["LINKEDIN"];
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => (part.startsWith("*") ? part.toUpperCase() : part.toLowerCase()));
+  return list.length ? list : ["linkedin"];
+}
+
+/** v2 takes either one group string ("*", "*:SOCIAL") or an array of providers. */
+export function providersForRequest(providers) {
+  const list = providers?.length ? providers : ["linkedin"];
+  const group = list.find((provider) => String(provider).startsWith("*"));
+  return group ?? list;
 }
 
 export function hostedAuthUrl(response) {
-  return response?.url || response?.link || null;
+  return response?.link || response?.url || null;
 }
 
 export async function mintConnectUrl(client, options = {}) {
-  const {
-    providers,
-    hours,
-    name,
-    notifyUrl,
-    successRedirectUrl,
-    failureRedirectUrl,
-  } = options;
+  const { providers, hours, redirectUri, state } = options;
 
   const data = await client.createHostedAuthLink({
-    providers: providers ?? ["LINKEDIN"],
+    providers: providersForRequest(providers),
     expiresOn: expiresOnFromHours(hours),
-    name,
-    notifyUrl,
-    successRedirectUrl,
-    failureRedirectUrl,
+    redirectUri,
+    state,
   });
 
   const url = hostedAuthUrl(data);
@@ -149,12 +155,13 @@ export function donePage() {
   );
 }
 
-export function failedPage() {
+export function failedPage(reason) {
+  const detail = reason ? `<p class="note">${escapeHtml(reason)}</p>` : "";
   return page(
     "Connection failed",
     `<div class="mark">&#9888;&#65039;</div>
     <h1>That did not go through</h1>
-    <p>The setup was cancelled or timed out. Open the original link again to retry.</p>`,
+    <p>The setup was cancelled or timed out. Open the original link again to retry.</p>${detail}`,
   );
 }
 
@@ -176,26 +183,7 @@ function send(res, status, body, extraHeaders = {}) {
   res.end(body);
 }
 
-/** Read a webhook body, refusing anything implausibly large. */
-function readBody(req, limit = 64 * 1024) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > limit) {
-        reject(new Error("Body too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
-  });
-}
-
-/** One JSON line per webhook, so you keep a record of who connected when. */
+/** One JSON line per connection, so you keep a record of who connected when. */
 export function appendConnectionLog(path, payload) {
   const row = {
     at: new Date().toISOString(),
@@ -215,9 +203,24 @@ function titleCase(value) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+function matchesProviders(account, providers) {
+  const list = providers?.length ? providers : ["linkedin"];
+  if (list.some((provider) => String(provider).startsWith("*"))) return true;
+  const provider = String(account?.provider ?? "").toLowerCase();
+  if (!provider) return isLinkedInAccount(account);
+  return list.includes(provider);
+}
+
 /**
  * Local hook a colleague reaches through a tunnel. The public origin is not
  * known until the tunnel is up, so it is injected afterwards via setOrigin.
+ *
+ * Unipile v2 has no server-to-server notify_url. Two signals replace it:
+ *  - the wizard's `redirect_uri` is this hook's /done, so the colleague's
+ *    browser brings back `account_id` + our `state` (or `error_title`);
+ *  - while any wizard handed out is still valid, GET /v2/accounts is polled
+ *    for an account that was not there before, which also catches people who
+ *    close the tab before the redirect lands.
  */
 export function startConnectHook({
   client,
@@ -226,13 +229,91 @@ export function startConnectHook({
   hours,
   providers,
   label,
-  notifySecret,
+  pollMs = 30_000,
   onConnected,
   onEvent,
 }) {
   let origin = `http://localhost:${port}`;
-  const notifyPath = `/notify/${notifySecret}`;
-  const providerLabel = providers?.length === 1 ? titleCase(providers[0]) : "account";
+  const providerLabel =
+    providers?.length === 1 && !String(providers[0]).startsWith("*")
+      ? titleCase(providers[0])
+      : "account";
+
+  // state -> expiry (ms) for every wizard minted by this process.
+  const pending = new Map();
+  // Account ids already reported, and every account id seen so far.
+  const reported = new Set();
+  let known = null;
+  let pollTimer = null;
+  let polling = false;
+
+  const prunePending = (now = Date.now()) => {
+    for (const [state, expiresAt] of pending) {
+      if (expiresAt <= now) pending.delete(state);
+    }
+  };
+
+  const report = (payload) => {
+    const id = payload?.account_id;
+    if (!id || reported.has(id)) return;
+    reported.add(id);
+    known?.add(id);
+    onConnected?.(payload);
+  };
+
+  const stopPolling = () => {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+  };
+
+  const pollOnce = async () => {
+    prunePending();
+    if (!pending.size) {
+      stopPolling();
+      return;
+    }
+    if (polling) return;
+    polling = true;
+    try {
+      const accounts = await client.fetchAllAccounts();
+      if (!known) {
+        // No baseline yet (the startup snapshot failed): this is it.
+        known = new Set(accounts.map((account) => account?.id).filter(Boolean));
+        return;
+      }
+      for (const account of accounts) {
+        const id = account?.id;
+        if (!id || known.has(id)) continue;
+        known.add(id);
+        if (!matchesProviders(account, providers)) continue;
+        report({
+          status: "CREATION_SUCCESS",
+          account_id: id,
+          name: label || null,
+          account_name: account.name ?? null,
+          source: "poll",
+        });
+      }
+    } catch (err) {
+      onEvent?.(`Account poll failed: ${err.message}`);
+    } finally {
+      polling = false;
+    }
+  };
+
+  const startPolling = () => {
+    if (pollTimer || !(pollMs > 0)) return;
+    pollTimer = setInterval(pollOnce, pollMs);
+    pollTimer.unref?.();
+  };
+
+  // Baseline of existing accounts, so only new ones are reported.
+  client
+    .fetchAllAccounts()
+    .then((accounts) => {
+      known ??= new Set(accounts.map((account) => account?.id).filter(Boolean));
+    })
+    .catch((err) => onEvent?.(`Could not snapshot existing accounts: ${err.message}`));
 
   const server = createServer(async (req, res) => {
     let parsed;
@@ -246,26 +327,6 @@ export function startConnectHook({
     const path = parsed.pathname.replace(/\/+$/, "") || "/";
     const method = req.method || "GET";
 
-    if (path === notifyPath) {
-      if (method !== "POST") {
-        res.writeHead(405, { allow: "POST" });
-        res.end();
-        return;
-      }
-      let payload = null;
-      try {
-        payload = JSON.parse(await readBody(req));
-      } catch {
-        payload = null;
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      if (payload) onConnected?.(payload);
-      return;
-    }
-
-    // Unknown paths are 404 whatever the method, so probing /notify/<guess>
-    // cannot be distinguished from any other dead URL.
     if (!GET_ROUTES.has(path)) {
       send(res, 404, errorPage("Not found."));
       return;
@@ -277,12 +338,40 @@ export function startConnectHook({
       return;
     }
 
+    // The wizard's redirect_uri. Unipile appends account_id, provider and our
+    // state on success, or error_title on failure. Only a state this process
+    // minted is trusted, so a hand-typed /done?account_id=... logs nothing.
     if (path === "/done") {
+      const params = parsed.searchParams;
+      const state = params.get("state");
+      const ours = Boolean(state) && pending.has(state);
+      const errorTitle = params.get("error_title");
+      if (errorTitle) {
+        if (ours) {
+          pending.delete(state);
+          onEvent?.(`A visitor's wizard failed: ${errorTitle}`);
+        }
+        send(res, 200, failedPage(errorTitle));
+        return;
+      }
+      const accountId = params.get("account_id");
+      if (accountId && ours) {
+        pending.delete(state);
+        report({
+          status: "CREATION_SUCCESS",
+          account_id: accountId,
+          name: label || null,
+          provider: params.get("provider"),
+          source: "redirect",
+        });
+      } else if (accountId) {
+        onEvent?.("Ignored a /done visit whose state this hook did not mint.");
+      }
       send(res, 200, donePage());
       return;
     }
     if (path === "/failed") {
-      send(res, 200, failedPage());
+      send(res, 200, failedPage(parsed.searchParams.get("error_title")));
       return;
     }
 
@@ -310,14 +399,15 @@ export function startConnectHook({
     }
 
     try {
+      const state = randomUUID();
       const wizard = await mintConnectUrl(client, {
         providers,
         hours,
-        name: label || undefined,
-        notifyUrl: `${origin}${notifyPath}`,
-        successRedirectUrl: `${origin}/done`,
-        failureRedirectUrl: `${origin}/failed`,
+        redirectUri: `${origin}/done`,
+        state,
       });
+      pending.set(state, Date.parse(expiresOnFromHours(hours)));
+      startPolling();
       onEvent?.("Minted a fresh wizard link for a visitor.");
       res.writeHead(302, { location: wizard, "cache-control": "no-store" });
       res.end();
@@ -338,11 +428,15 @@ export function startConnectHook({
     server.listen(port, "0.0.0.0", () => {
       resolve({
         server,
-        notifyPath,
         setOrigin(next) {
           origin = String(next).replace(/\/+$/, "");
         },
-        close: () => new Promise((done) => server.close(done)),
+        // Exposed for tests: run one account poll now.
+        pollNow: pollOnce,
+        close: () => {
+          stopPolling();
+          return new Promise((done) => server.close(done));
+        },
       });
     });
   });

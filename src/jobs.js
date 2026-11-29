@@ -28,9 +28,15 @@ export function numericIdFromCompanyItem(item) {
   );
 }
 
+/** LinkedIn's classic job search serves at most this many results per query. */
+export const JOB_SEARCH_RESULT_CAP = 1000;
+
+/** Consecutive pages that add nothing new before we assume offset is not moving. */
+const MAX_STALE_PAGES = 3;
+
 function pageItems(page) {
-  if (Array.isArray(page?.items)) return page.items;
   if (Array.isArray(page?.data)) return page.data;
+  if (Array.isArray(page?.items)) return page.items;
   return [];
 }
 
@@ -54,21 +60,23 @@ export async function fetchJobsForCompany({
   const target = count ?? Infinity;
   const seen = new Set();
   const jobs = [];
-  let cursor;
+  let offset = 0;
   let pages = 0;
+  let stalePages = 0;
   let totalCount = null;
 
   while (jobs.length < target) {
     await humanDelay(config, { first: pages === 0 });
 
-    const page = await client.searchJobs({ companyId, cursor, limit, region: searchRegion });
+    const page = await client.searchJobs({ companyId, offset, limit, region: searchRegion });
     pages += 1;
 
     const rawItems = pageItems(page);
     if (totalCount == null) {
-      totalCount = page?.paging?.total_count ?? page?.total_count ?? null;
+      totalCount = page?.total_count ?? page?.paging?.total_count ?? null;
     }
 
+    let added = 0;
     for (const raw of rawItems) {
       if (jobs.length >= target) break;
       const job = normalizeJob(raw);
@@ -76,6 +84,7 @@ export async function fetchJobsForCompany({
       if (!key || seen.has(key)) continue;
       seen.add(key);
       jobs.push(stripJob(job, includeRaw));
+      added += 1;
     }
 
     onPage?.({
@@ -85,9 +94,13 @@ export async function fetchJobsForCompany({
       totalCount,
     });
 
-    const next = page?.cursor || page?.next_cursor || null;
-    if (!rawItems.length || !next || jobs.length >= target) break;
-    cursor = next;
+    // v2 job search pages by offset; `limit` is a ceiling, so advance by what came back.
+    offset += rawItems.length;
+    stalePages = added === 0 ? stalePages + 1 : 0;
+
+    if (!rawItems.length || jobs.length >= target) break;
+    if (totalCount != null && offset >= totalCount) break;
+    if (offset >= JOB_SEARCH_RESULT_CAP || stalePages >= MAX_STALE_PAGES) break;
   }
 
   return { jobs, pages, totalCount };

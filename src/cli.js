@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { getConfig } from "./config.js";
 import { extract } from "./extract.js";
@@ -23,31 +22,33 @@ import {
 } from "./profiles.js";
 import {
   UnipileClient,
+  accountStatusSummary,
   hasSalesNavigator,
   isLinkedInAccount,
-  sourceStatusSummary,
 } from "./unipile.js";
 
 function usage() {
-  return `Usage:
+  return `Usage (Unipile API v2; needs UNIPILE_V2_API_KEY):
   node src/cli.js extract --url <sales-navigator-url> [--count <n>] [--out <path>] [--include-raw]
   node src/cli.js extract <sales-navigator-url> [count]
   node src/cli.js company-profile --from <extract.json> [--out <path>] [--include-raw]
   node src/cli.js company-profile --id <company-id-or-slug> [--out <path>] [--include-raw]
   node src/cli.js jobs --from <companies-or-profiles.json> [--count <n>] [--region <geo-id>] [--out <path>] [--include-raw]
-  node src/cli.js connect [--label <name>] [--hours 2] [--providers LINKEDIN]
+  node src/cli.js connect [--label <name>] [--hours 2] [--providers linkedin]
                           [--port 8787] [--token <secret>] [--direct] [--no-tunnel]
   node src/cli.js list-accounts
 
 connect opens a free cloudflared tunnel and prints one https URL to send over
-WhatsApp. Everyone who opens it gets a freshly minted Unipile wizard, so the
-link survives Unipile's daily expiry of hosted-auth URLs. It stays alive until
-you stop it. Use --direct for a single raw wizard URL with no tunnel, or
---no-tunnel to run the hook behind your own tunnel (CONNECT_HOOK_PUBLIC_URL).
+WhatsApp. Everyone who opens it gets a freshly minted Unipile wizard (each
+wizard is for one person), and the wizard redirects back to the hook when done,
+so the terminal reports who connected. It stays alive until you stop it. Use
+--direct for a single raw wizard URL with no tunnel, or --no-tunnel to run the
+hook behind your own tunnel (CONNECT_HOOK_PUBLIC_URL).
 
-Omit --count on extract to fetch every page Unipile returns (LinkedIn caps Sales
-Navigator people at ~2500 and companies at ~1000). On jobs, --count caps jobs
-per company; omit it to paginate each company's classic job search fully.
+Omit --count on extract to fetch every page Unipile returns, 50 per request
+(LinkedIn caps Sales Navigator people at 2500 and companies at 1000). On jobs,
+--count caps jobs per company; omit it to paginate each company's classic job
+search fully.
 
 Classic job search is location-scoped. It defaults to "Worldwide" (92000000) so a
 company's postings show up regardless of the acting seat's country; pass --region
@@ -354,26 +355,30 @@ async function cmdListAccounts() {
   const accounts = await client.fetchAllAccounts();
 
   if (!accounts.length) {
-    console.error("No accounts returned. Check UNIPILE_API_KEY and UNIPILE_DSN.");
+    console.error(
+      "No accounts returned. Check UNIPILE_V2_API_KEY (a Service Key of the v2 application).",
+    );
     process.exitCode = 1;
     return;
   }
 
   console.error("Connected Unipile accounts:\n");
   for (const account of accounts) {
-    const id = account.id ?? account.account_id ?? "?";
-    const type = account.type ?? account.provider ?? "";
-    const name = account.name ?? account.display_name ?? "";
-    const status = sourceStatusSummary(account);
+    const id = account.id ?? "?";
+    const provider = account.provider ?? "";
+    const name = account.name ?? "";
+    const status = accountStatusSummary(account);
     const sn = isLinkedInAccount(account) && hasSalesNavigator(account) ? "  SN" : "";
-    console.error(`  ${id}  ${type}  ${name}  [${status}]${sn}`);
+    const v1 = account.metadata?.v1_account_id ? `  (v1 ${account.metadata.v1_account_id})` : "";
+    console.error(`  ${id}  ${provider}  ${name}  [${status}]${sn}${v1}`);
   }
   const sn = accounts.filter(
     (account) => isLinkedInAccount(account) && hasSalesNavigator(account),
   ).length;
   console.error(
-    `\nExtract (Sales Navigator search) round-robins only the ${sn} seat(s) marked SN.\n` +
-      `company-profile and jobs round-robin every connected LinkedIn account.`,
+    `\nExtract (Sales Navigator search) round-robins only the ${sn} seat(s) marked SN\n` +
+      `(metadata.products_connection_status.sales_navigator = running).\n` +
+      `company-profile and jobs round-robin every LinkedIn account with classic running.`,
   );
 }
 
@@ -384,12 +389,21 @@ async function cmdConnect(args) {
   const providers = parseProviders(args.providers);
   const label = args.label ?? args.name;
 
-  // One raw wizard URL, no server and no tunnel. Single use, and Unipile drops
-  // every hosted-auth link on its daily restart, so send it right away.
+  // One raw wizard URL, no server and no tunnel. Meant for one person and it
+  // expires after --hours. v2 insists on a redirect_uri, so the browser lands
+  // on CONNECT_DIRECT_REDIRECT_URL when done; nothing reports back here.
   if (args.direct) {
-    const url = await mintConnectUrl(client, { providers, hours, name: label });
+    const url = await mintConnectUrl(client, {
+      providers,
+      hours,
+      redirectUri: config.connectDirectRedirectUrl,
+      state: label || undefined,
+    });
     console.error(`\nWhatsApp:\n${whatsappText(url, label)}\n`);
-    console.error("This wizard URL is single-use and expires. Send it now.");
+    console.error(
+      "This wizard URL is for one person and expires. Send it now.\n" +
+        "Nothing reports back in --direct mode: run `npm run accounts` afterwards to see the new account.",
+    );
     console.log(url);
     return;
   }
@@ -404,13 +418,16 @@ async function cmdConnect(args) {
     hours,
     providers,
     label,
-    notifySecret: randomUUID(),
+    pollMs: config.connectPollMs,
     onEvent: (message) => console.error(`  ${message}`),
     onConnected: (payload) => {
       const status = String(payload?.status ?? "").toUpperCase();
       const who = payload?.name ? `${payload.name} ` : "";
       if (status === "CREATION_SUCCESS" || status === "RECONNECTED") {
-        console.error(`\n  OK  ${who}connected - account_id ${payload?.account_id ?? "?"}`);
+        const account = payload?.account_name ? ` (${payload.account_name})` : "";
+        console.error(
+          `\n  OK  ${who}connected - account_id ${payload?.account_id ?? "?"}${account}`,
+        );
       } else {
         console.error(`\n  !!  ${who}callback: ${status || "unknown status"}`);
       }
